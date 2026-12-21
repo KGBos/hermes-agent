@@ -313,6 +313,11 @@ def decompose_task(
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
     with kbc.connect_closing() as conn:
+        if conn.execute(
+            f"SELECT 1 FROM tasks WHERE id = ? AND {_HUMAN_TRIAGE_SQL}",
+            (task_id, kb.BLOCK_RECURRENCE_LIMIT),
+        ).fetchone():
+            return DecomposeOutcome(task_id, False, "task needs human triage")
         if conn.execute(_DECOMPOSED_EVENT_SQL, (task_id,)).fetchone():
             return DecomposeOutcome(task_id, False, "task already decomposed")
 
@@ -340,22 +345,26 @@ def decompose_task(
 
 
 _DECOMPOSED_EVENT_SQL = "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'decomposed' LIMIT 1"
+# Dependency waits preserve the counter but never trigger the block-loop breaker.
+_HUMAN_TRIAGE_SQL = (
+    "(block_kind IS 'needs_input' OR (block_kind IS NOT 'dependency' AND block_recurrences >= ?))"
+)
 TRIAGE_SCAN_LIMIT = 1000
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Return task ids in the triage column that have not already been decomposed.
+    """Return triage task ids eligible for decomposition.
 
     A re-triaged root keeps its ``decomposed`` event, and the graph layer refuses to decompose it
-    again, so offering it would spend a model call per sweep. The exclusion is part of the query,
-    ahead of the limit, so held cards cannot fill the scan window and starve eligible ones; the
-    order and tenant rules are ``kb.list_tasks``'s.
+    again. Repeated blocks and needs-input cards require human triage. Both exclusions are applied
+    before the limit so held cards cannot starve eligible ones. Order and tenant rules match
+    ``kb.list_tasks``.
     """
     query = (
-        "SELECT id FROM tasks WHERE status = 'triage' AND NOT EXISTS "
+        f"SELECT id FROM tasks WHERE status = 'triage' AND NOT {_HUMAN_TRIAGE_SQL} AND NOT EXISTS "
         "(SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.kind = 'decomposed')"
     )
-    params: list[object] = []
+    params: list[object] = [kb.BLOCK_RECURRENCE_LIMIT]
     if tenant is not None:
         query += " AND tenant = ?"
         params.append(tenant)

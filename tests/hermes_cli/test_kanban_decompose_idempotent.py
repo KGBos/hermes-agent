@@ -58,6 +58,32 @@ def test_list_triage_ids_skips_decomposed_tasks(kanban_home):
     assert decomp.list_triage_ids() == [fresh]
 
 
+@pytest.mark.parametrize("kind, repeats", [("needs_input", True), ("capability", True), ("needs_input", False)])
+def test_human_triage_is_not_sent_to_the_model(kanban_home, monkeypatch, kind, repeats):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="Needs human triage", assignee="worker", priority=9)
+        assert kb.block_task(conn, tid, reason="stuck", kind=kind)
+        if repeats:
+            assert kb.unblock_task(conn, tid)
+            assert kb.block_task(conn, tid, reason="stuck again", kind=kind)
+            assert any(event.kind == "block_loop_detected" for event in kb.list_events(conn, tid))
+        else:
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (tid,))
+        assert kb.get_task(conn, tid).status == "triage"
+
+    fresh = _triage("eligible")
+    monkeypatch.setattr(decomp, "TRIAGE_SCAN_LIMIT", 1)
+    call_aux = MagicMock(return_value=('{"fanout": false, "title": "Try again"}', ""))
+    monkeypatch.setattr(decomp, "_call_aux", call_aux)
+
+    assert decomp.decompose_task(tid).ok is False
+    call_aux.assert_not_called()
+    assert decomp.list_triage_ids() == [fresh]
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == "triage"
+
+
 def test_decomposed_cards_do_not_fill_the_scan_window(kanban_home, monkeypatch):
     """Held cards ahead of the window must not hide eligible work behind them."""
     monkeypatch.setattr(decomp, "TRIAGE_SCAN_LIMIT", 2)
