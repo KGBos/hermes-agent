@@ -32,11 +32,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          if git merge --no-edit upstream/main; then
-            echo "Upstream merged."
+          git rev-parse HEAD > /tmp/pre-sha
+          if git merge --squash --no-edit upstream/main; then
+            echo "Upstream staged."
           else
             echo "Merge conflict: fork left unchanged. Resolve manually."
             exit 1
+          fi
+          # GitHub's automatic token cannot push changes under .github/workflows,
+          # so restore this fork's workflow files and keep them out of the sync commit.
+          git rm -r --quiet .github/workflows
+          git checkout "$(cat /tmp/pre-sha)" -- .github/workflows
+          if git diff --cached --quiet; then
+            echo "No upstream changes."
+          else
+            git commit -m "sync: upstream $(git rev-parse --short upstream/main)"
           fi
 
       - name: Push main
