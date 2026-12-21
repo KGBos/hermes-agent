@@ -41,8 +41,9 @@ jobs:
           fi
           # GitHub's automatic token cannot push changes under .github/workflows,
           # so restore this fork's workflow files and keep them out of the sync commit.
-          git rm -r --quiet .github/workflows
+          git reset --quiet
           git checkout "$(cat /tmp/pre-sha)" -- .github/workflows
+          git add -A
           if git diff --cached --quiet; then
             echo "No upstream changes."
           else
