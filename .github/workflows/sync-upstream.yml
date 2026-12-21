@@ -28,27 +28,49 @@ jobs:
       - name: Fetch upstream
         run: git fetch upstream main
 
-      - name: Merge upstream into main
+      - name: Backup current main
+        run: |
+          git branch -f backup/pre-sync HEAD
+          git push origin backup/pre-sync
+
+      - name: Sync upstream since last sync
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          BASE="$(cat .sync-base 2>/dev/null || true)"
+          UPSTREAM="$(git rev-parse upstream/main)"
+          if [ -n "$BASE" ] && [ "$BASE" != "$UPSTREAM" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "Applying $BASE..$UPSTREAM (excluding workflows)"
+            if git diff "$BASE..$UPSTREAM" -- . ':(exclude).github/workflows' | git apply --check; then
+              git diff "$BASE..$UPSTREAM" -- . ':(exclude).github/workflows' | git apply
+              printf '%s\n' "$UPSTREAM" > .sync-base
+              git add -A
+              if git diff --cached --quiet; then
+                echo "No changes."
+              else
+                git commit -m "sync: upstream ${UPSTREAM:0:8}"
+              fi
+              exit 0
+            fi
+            echo "Delta apply failed; falling back to merge."
+          else
+            echo "No sync base or already up to date; using merge fallback."
+          fi
           git rev-parse HEAD > /tmp/pre-sha
           if git merge --squash --no-edit upstream/main; then
-            echo "Upstream staged."
+            git reset --quiet
+            rm -rf .github/workflows
+            git checkout "$(cat /tmp/pre-sha)" -- .github/workflows
+            printf '%s\n' "$UPSTREAM" > .sync-base
+            git add -A
+            if git diff --cached --quiet; then
+              echo "No upstream changes."
+            else
+              git commit -m "sync: upstream ${UPSTREAM:0:8}"
+            fi
           else
-            echo "Merge conflict: fork left unchanged. Resolve manually."
+            echo "Merge conflict: fork left unchanged. Resolve manually; backup/pre-sync holds the pre-sync state."
             exit 1
-          fi
-          # GitHub's automatic token cannot push changes under .github/workflows,
-          # so restore this fork's workflow files and keep them out of the sync commit.
-          git reset --quiet
-          rm -rf .github/workflows
-          git checkout "$(cat /tmp/pre-sha)" -- .github/workflows
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No upstream changes."
-          else
-            git commit -m "sync: upstream $(git rev-parse --short upstream/main)"
           fi
 
       - name: Push main
