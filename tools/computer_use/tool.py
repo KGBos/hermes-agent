@@ -1268,9 +1268,16 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
         book.invalidate()
     # delivery_mode / bring_to_front thread through every input action (background → foreground ladder); input
     # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
-    # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
-    res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
-                                                 if spec.input else dict(fence=fence, session_id=session_id)))
+    # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa). Input reaches
+    # the fence through ``backend.input_fence`` for this call only: its pre-input reads can outlast the lease.
+    if spec.input:
+        backend.input_fence = fence
+    try:
+        res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
+                                                     if spec.input else dict(fence=fence, session_id=session_id)))
+    finally:
+        if spec.input:
+            backend.input_fence = None
     return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
                                                                          session_id=session_id)
 
@@ -1283,6 +1290,10 @@ def _classify_action_result(res: ActionResult) -> dict[str, Any]:
     if res.effect == "unverifiable":
         return {"decision": "verify_fresh_state", "hint": ("Input was delivered but not confirmed. Re-capture and check the "
                 "result BEFORE any retry — do not repeat the input on an escalation recommendation alone.")}
+    if res.code == "stale_element":  # refused before any input: the capture no longer describes the window
+        return {"decision": "verify_fresh_state", "hint": (
+            "No input was sent: the element changed since the capture. Capture again and act on the new index; "
+            "do not retry at the old coordinates or with another delivery mode.")}
     if res.effect == "suspected_noop" or not res.ok or res.code is not None:
         meta = res.meta if isinstance(res.meta, dict) else {}
         delivered, requested = meta.get("delivered_chars"), meta.get("requested_chars")
